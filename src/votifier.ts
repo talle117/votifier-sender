@@ -91,6 +91,33 @@ export const parse_key = (raw: string): ParsedKey => {
 };
 
 /**
+ * The vote a relay request asks for, or null when it names no host or no usable port.
+ *
+ * @param body - The parsed JSON body: `{ settings: { key, host, port, data: { user, site?, service?, addr? } } }`.
+ * @param timestamp - When the vote happened, in milliseconds.
+ */
+export const read_request = (body: unknown, timestamp: number): Vote | null => {
+  const settings = (body as { settings?: unknown } | null)?.settings;
+  if (!settings || typeof settings !== "object") return null;
+  const { key, host: raw_host, port: raw_port, data: raw_data } = settings as Record<string, unknown>;
+  const host = typeof raw_host === "string" ? raw_host.trim() : "";
+  const port = Number(raw_port);
+  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const data = (raw_data && typeof raw_data === "object" ? raw_data : {}) as Record<string, unknown>;
+  return {
+    key: String(key ?? ""),
+    host,
+    port,
+    // v1 calls it the service, v2 serviceName. Callers send `site`, or `service`.
+    service: String(data.service || data.site || "votifier-sender"),
+    username: String(data.user ?? ""),
+    address: String(data.addr || "127.0.0.1"),
+    timestamp,
+    timeoutMs: 8000,
+  };
+};
+
+/**
  * A Votifier v1 vote: the five lines RSA-encrypted (PKCS#1 v1.5) with the server's public key, 256 bytes for the
  * 2048-bit keys every Votifier generates.
  */
@@ -198,13 +225,21 @@ export const send_vote = (vote: Vote): Promise<VoteResult> => {
       socket.destroy();
       resolve({ protocol, greeting, acknowledged: false, ...result });
     };
-    const delivered = (acknowledged: boolean) =>
-      finish({
+    const delivered = (acknowledged: boolean) => {
+      // Every Votifier greets on connect, so a silent port that took the bytes is most likely the game's or another service's.
+      if (greeting === null && !acknowledged)
+        return finish({
+          outcome: "error",
+          reason: "no_greeting",
+          message: "The vote was sent, but nothing on that port greeted like Votifier does. Check that the port is Votifier's, not the game's.",
+        });
+      return finish({
         outcome: "ok",
         reason: "delivered",
         message: acknowledged ? "The server confirmed the vote." : "The vote was sent; this server doesn't confirm v1 votes.",
         acknowledged,
       });
+    };
     const after = (ms: number, run: () => void) => timers.push(setTimeout(run, Math.min(ms, remaining())));
 
     const send = (challenge: string | null) => {
@@ -226,15 +261,15 @@ export const send_vote = (vote: Vote): Promise<VoteResult> => {
     };
 
     const on_line = (line: string) => {
+      const [word, version, challenge] = line.trim().split(/\s+/);
+      if (word === "VOTIFIER") greeting = `VOTIFIER ${version ?? ""}`.trim();
       if (stage === "greeting") {
-        const [word, version, challenge] = line.trim().split(/\s+/);
         if (word !== "VOTIFIER")
           return finish({
             outcome: "error",
             reason: "not_votifier",
             message: "Something answered on that port, but it isn't Votifier. Check the port in your Votifier config.yml.",
           });
-        greeting = `VOTIFIER ${version ?? ""}`.trim();
         if (parsed.kind === "token" && !challenge)
           return finish({
             outcome: "bad_key",
@@ -244,7 +279,8 @@ export const send_vote = (vote: Vote): Promise<VoteResult> => {
           });
         return send(challenge ?? null);
       }
-      if (stage === "sent") {
+      // A greeting that lands after a v1 vote went out on the grace timer.
+      if (stage === "sent" && word !== "VOTIFIER") {
         let reply: { status?: string; cause?: string; error?: string } | null = null;
         try {
           reply = JSON.parse(line);

@@ -3,7 +3,7 @@ const test = require("node:test");
 const assert = require("node:assert");
 const net = require("node:net");
 const crypto = require("node:crypto");
-const { parse_key, send_vote } = require("../dist/votifier");
+const { parse_key, read_request, send_vote } = require("../dist/votifier");
 
 const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
 const KEY = publicKey.export({ type: "spki", format: "der" }).toString("base64");
@@ -83,12 +83,47 @@ test("a v1 server that answers ok counts as acknowledged", async () => {
   assert.deepStrictEqual([result.outcome, result.protocol, result.acknowledged], ["ok", "v1", true]);
 });
 
-test("an RSA key still goes to a listener that never greets", async () => {
+test("an RSA key still goes to a listener that never greets, but it isn't reported as delivered", async () => {
   const server = await fake_server({ greeting: null });
   const result = await vote(server.port, KEY);
   server.close();
-  assert.strictEqual(result.outcome, "ok");
+  assert.deepStrictEqual([result.outcome, result.reason], ["error", "no_greeting"]);
   assert.strictEqual(server.votes.length, 1);
+});
+
+test("a greeting that arrives after the vote went still counts as Votifier", async () => {
+  const late = net.createServer({ allowHalfOpen: true }, (socket) => {
+    socket.on("data", () => {});
+    setTimeout(() => socket.end("VOTIFIER 1.9\n"), 2800);
+  });
+  await new Promise((r) => late.listen(0, "127.0.0.1", r));
+  const result = await vote(late.address().port, KEY);
+  late.close();
+  assert.deepStrictEqual([result.outcome, result.greeting], ["ok", "VOTIFIER 1.9"]);
+});
+
+test("read_request turns a relay body into a vote and refuses what can't be sent", () => {
+  const ok = read_request({ settings: { key: ` ${TOKEN} `, host: " play.example.com ", port: "8192", data: { user: "Notch", site: "https://crafty.gg" } } }, 1700000000000);
+  assert.deepStrictEqual(ok, {
+    key: ` ${TOKEN} `,
+    host: "play.example.com",
+    port: 8192,
+    service: "https://crafty.gg",
+    username: "Notch",
+    address: "127.0.0.1",
+    timestamp: 1700000000000,
+    timeoutMs: 8000,
+  });
+  for (const settings of [
+    undefined,
+    { key: TOKEN, host: "a.b", port: null, data: {} },
+    { key: TOKEN, host: "a.b", port: 0, data: {} },
+    { key: TOKEN, host: "a.b", port: 65536, data: {} },
+    { key: TOKEN, host: "a.b", port: 81.5, data: {} },
+    { key: TOKEN, host: "   ", port: 8192, data: {} },
+    { key: TOKEN, port: 8192, data: {} },
+  ])
+    assert.strictEqual(read_request({ settings }, 0), null);
 });
 
 test("a token sends a signed v2 vote with the challenge", async () => {

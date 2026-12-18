@@ -1,6 +1,6 @@
 import express from "express";
 import cors from "cors";
-import { send_vote, Outcome } from "./votifier";
+import { read_request, send_vote, Outcome, VoteResult } from "./votifier";
 const app = express();
 
 app.use(express.json());
@@ -18,29 +18,26 @@ app.post("/", async (req, res) => {
       "X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version",
   });
   res.header("Access-Control-Allow-Origin", "*");
-  const settings = (req.body as any)?.settings ?? {};
-  const data = settings.data ?? {};
-  try {
-    const result = await send_vote({
-      key: String(settings.key ?? ""),
-      host: String(settings.host ?? "").trim(),
-      port: Number(settings.port),
-      // v1 calls it the service, v2 serviceName. Callers send `site`, or `service`.
-      service: String(data.service || data.site || "votifier-sender"),
-      username: String(data.user ?? ""),
-      address: String(data.addr || "127.0.0.1"),
-      timestamp: new Date().getTime(),
-      timeoutMs: 8000,
-    });
-    return res.status(STATUS[result.outcome]).json({ success: result.outcome === "ok", ...result });
-  } catch (e) {
+  const vote = read_request(req.body, Date.now());
+  if (!vote)
     return res.status(400).json({
       success: false,
       outcome: "error",
       reason: "invalid_request",
-      message: "Data provided (host or port) could be invalid",
+      message: "Send settings with a host and a port between 1 and 65535.",
     });
-  }
+  // Express 4 leaves a rejected handler hanging until the function times out, so answer every failure here.
+  const result = await send_vote(vote).catch(
+    (error: Error): VoteResult => ({
+      outcome: "error",
+      reason: "relay_error",
+      message: `The relay couldn't send the vote: ${error.message}`,
+      protocol: null,
+      greeting: null,
+      acknowledged: false,
+    }),
+  );
+  return res.status(STATUS[result.outcome]).json({ success: result.outcome === "ok", ...result });
 });
 
 app.get("/", (req, res) => {
