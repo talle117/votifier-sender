@@ -1,12 +1,15 @@
 import express from "express";
-import votifier from "votifier-send";
 import cors from "cors";
+import { send_vote, Outcome } from "./votifier";
 const app = express();
 
 app.use(express.json());
 app.use(cors());
 
-app.post("/", (req, res) => {
+// 400 when the key can't work with the server, 500 for anything else that failed, as before.
+const STATUS: Record<Outcome, number> = { ok: 200, bad_key: 400, refused: 500, timeout: 500, error: 500 };
+
+app.post("/", async (req, res) => {
   res.set({
     "Access-Control-Allow-Credentials": true,
     "Access-Control-Allow-Origin": "*",
@@ -15,25 +18,27 @@ app.post("/", (req, res) => {
       "X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version",
   });
   res.header("Access-Control-Allow-Origin", "*");
-  const { settings } = req.body as any;
-  settings.data.timestamp = new Date().getTime();
+  const settings = (req.body as any)?.settings ?? {};
+  const data = settings.data ?? {};
   try {
-    votifier.send(settings, (err: any) => {
-      if (err) {
-        return res.status(500).json({
-          success: false,
-          message: "Something went wrong - Server could be offline",
-        });
-      }
-      return res
-        .status(200)
-        .json({ success: true, message: "Votifier signal forwarded" });
+    const result = await send_vote({
+      key: String(settings.key ?? ""),
+      host: String(settings.host ?? "").trim(),
+      port: Number(settings.port),
+      // v1 calls it the service, v2 serviceName. Callers send `site`, or `service`.
+      service: String(data.service || data.site || "votifier-sender"),
+      username: String(data.user ?? ""),
+      address: String(data.addr || "127.0.0.1"),
+      timestamp: new Date().getTime(),
+      timeoutMs: 8000,
     });
+    return res.status(STATUS[result.outcome]).json({ success: result.outcome === "ok", ...result });
   } catch (e) {
     return res.status(400).json({
       success: false,
-      message: e,
-      friendly: "Data provided (public key or IP) could be invalid",
+      outcome: "error",
+      reason: "invalid_request",
+      message: "Data provided (host or port) could be invalid",
     });
   }
 });
